@@ -2428,6 +2428,7 @@ def anthropic_messages_pt(  # noqa: PLR0915
 
         # Track unique tool IDs in this merge block to avoid duplication
         unique_tool_ids: Set[str] = set()
+        _content_block_order = None
 
         assistant_content: List[AnthropicMessagesAssistantMessageValues] = []
         ## MERGE CONSECUTIVE ASSISTANT CONTENT ##
@@ -2443,6 +2444,14 @@ def anthropic_messages_pt(  # noqa: PLR0915
                 if _compaction_blocks and isinstance(_compaction_blocks, list):
                     # Add compaction blocks at the beginning of assistant content : https://platform.claude.com/docs/en/build-with-claude/compaction
                     assistant_content.extend(_compaction_blocks)  # type: ignore
+
+                # If the original content block ordering was preserved,
+                # use it after normal reconstruction to reorder blocks
+                # in the correct interleaved sequence.  This preserves
+                # litellm processing (cache points, etc.) while fixing
+                # the interleaving of thinking / server_tool_use blocks.
+                # Fixes: https://github.com/BerriAI/litellm/issues/23047
+                _content_block_order = _provider_specific_fields_raw.get("content_block_order")
 
             thinking_blocks = assistant_content_block.get("thinking_blocks", None)
             if (
@@ -2564,6 +2573,72 @@ def anthropic_messages_pt(  # noqa: PLR0915
                 )
 
             msg_i += 1
+
+        # Reorder assembled blocks to match original Anthropic ordering.
+        # The existing reconstruction adds thinking blocks first, then text,
+        # then tool_calls — but Anthropic requires the original interleaved
+        # order when thinking blocks and server_tool_use coexist.
+        # We match each block in the order metadata to the corresponding
+        # reconstructed block by type (and id where available), preserving
+        # all litellm modifications (cache points, etc.).
+        if (
+            _content_block_order
+            and isinstance(_content_block_order, list)
+            and assistant_content
+        ):
+            from collections import defaultdict
+
+            # Separate compaction blocks (always go first) from reorderable content
+            compaction_prefix = []
+            reorderable = []
+            for blk in assistant_content:
+                blk_type = blk.get("type", "") if isinstance(blk, dict) else ""
+                if blk_type == "compaction":
+                    compaction_prefix.append(blk)
+                else:
+                    reorderable.append(blk)
+
+            # Build lookup pools by type; blocks with 'id' or 'tool_use_id'
+            # get indexed for precise matching
+            pools: Dict[str, list] = defaultdict(list)
+            id_map: Dict[str, Any] = {}
+            tool_use_id_map: Dict[str, Any] = {}
+            for blk in reorderable:
+                blk_type = blk.get("type", "") if isinstance(blk, dict) else ""
+                if isinstance(blk, dict) and blk.get("id"):
+                    id_map[blk["id"]] = blk
+                elif isinstance(blk, dict) and blk.get("tool_use_id"):
+                    tool_use_id_map[blk["tool_use_id"]] = blk
+                else:
+                    pools[blk_type].append(blk)
+
+            ordered: List[AnthropicMessagesAssistantMessageValues] = list(compaction_prefix)  # type: ignore
+            used_by_id: Set[str] = set()
+            used_by_tool_use_id: Set[str] = set()
+            pool_indices: Dict[str, int] = defaultdict(int)
+            for entry in _content_block_order:
+                etype = entry.get("type", "")
+                eid = entry.get("id")
+                etool_use_id = entry.get("tool_use_id")
+                matched = None
+                if eid and eid in id_map and eid not in used_by_id:
+                    matched = id_map[eid]
+                    used_by_id.add(eid)
+                elif etool_use_id and etool_use_id in tool_use_id_map and etool_use_id not in used_by_tool_use_id:
+                    matched = tool_use_id_map[etool_use_id]
+                    used_by_tool_use_id.add(etool_use_id)
+                elif etype in pools and pool_indices[etype] < len(pools[etype]):
+                    matched = pools[etype][pool_indices[etype]]
+                    pool_indices[etype] += 1
+                if matched is not None:
+                    ordered.append(matched)  # type: ignore
+
+            # Append any remaining blocks not covered by the order metadata
+            for blk in reorderable:
+                if blk not in ordered:
+                    ordered.append(blk)  # type: ignore
+
+            assistant_content = ordered
 
         if assistant_content:
             new_messages.append({"role": "assistant", "content": assistant_content})
