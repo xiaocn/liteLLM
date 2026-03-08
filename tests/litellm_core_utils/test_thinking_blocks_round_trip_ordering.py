@@ -6,6 +6,9 @@ response content array interleaves thinking blocks with server_tool_use /
 web_search_tool_result blocks.  On round-trip, anthropic_messages_pt()
 must preserve this interleaving, otherwise Anthropic rejects the request
 with "thinking blocks cannot be modified".
+
+The fix stores only the content block *type ordering* metadata (not raw
+content) so that litellm transformations (cache points, etc.) still apply.
 """
 
 import sys
@@ -27,46 +30,11 @@ def _make_interleaved_assistant_message():
     The original Anthropic content order was:
       [thinking_1, server_tool_use_1, web_search_result_1,
        thinking_2, text_1, server_tool_use_2, web_search_result_2]
-    """
-    original_content = [
-        {
-            "type": "thinking",
-            "thinking": "Let me search for fast.ai news first.",
-            "signature": "sig_1_abc",
-        },
-        {
-            "type": "server_tool_use",
-            "id": "srvtoolu_001",
-            "name": "web_search",
-            "input": {"query": "fast.ai latest news"},
-        },
-        {
-            "type": "web_search_tool_result",
-            "tool_use_id": "srvtoolu_001",
-            "content": [{"type": "web_search_result", "url": "https://fast.ai", "title": "fast.ai"}],
-        },
-        {
-            "type": "thinking",
-            "thinking": "Now let me search for answer.ai news.",
-            "signature": "sig_2_def",
-        },
-        {
-            "type": "text",
-            "text": "Here are the results so far.",
-        },
-        {
-            "type": "server_tool_use",
-            "id": "srvtoolu_002",
-            "name": "web_search",
-            "input": {"query": "answer.ai latest news"},
-        },
-        {
-            "type": "web_search_tool_result",
-            "tool_use_id": "srvtoolu_002",
-            "content": [{"type": "web_search_result", "url": "https://answer.ai", "title": "answer.ai"}],
-        },
-    ]
 
+    content_block_order stores only type+identity metadata (no raw
+    content), so litellm cache points and other transformations are
+    preserved during reconstruction.
+    """
     return {
         "role": "assistant",
         "content": "Here are the results so far.",
@@ -126,16 +94,25 @@ def _make_interleaved_assistant_message():
                     "content": [{"type": "web_search_result", "url": "https://answer.ai", "title": "answer.ai"}],
                 },
             ],
-            "anthropic_content": original_content,
+            # Only type+identity metadata — NOT raw content
+            "content_block_order": [
+                {"type": "thinking"},
+                {"type": "server_tool_use", "id": "srvtoolu_001"},
+                {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_001"},
+                {"type": "thinking"},
+                {"type": "text"},
+                {"type": "server_tool_use", "id": "srvtoolu_002"},
+                {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_002"},
+            ],
         },
     }
 
 
-def test_preserved_content_ordering_with_anthropic_content():
+def test_content_block_order_reordering():
     """
-    When provider_specific_fields contains 'anthropic_content' (preserved
-    from the original Anthropic response), anthropic_messages_pt() must
-    use it directly to maintain the exact interleaving order.
+    When provider_specific_fields contains 'content_block_order' metadata,
+    anthropic_messages_pt() must reorder the reconstructed blocks to match
+    the original interleaving — without bypassing litellm's processing.
     """
     messages = [
         {"role": "user", "content": "Search the web for news about fast.ai and answer.ai"},
@@ -175,9 +152,9 @@ def test_preserved_content_ordering_with_anthropic_content():
 
 def test_thinking_blocks_not_duplicated():
     """
-    When anthropic_content is used, thinking blocks must appear exactly
-    as they do in the original content — not duplicated from the top-level
-    thinking_blocks field.
+    When content_block_order reordering is applied, thinking blocks must
+    appear exactly twice — not duplicated by both the top-level
+    thinking_blocks field and the reordering.
     """
     messages = [
         {"role": "user", "content": "Search for news"},
@@ -190,17 +167,14 @@ def test_thinking_blocks_not_duplicated():
     content = assistant_msgs[0]["content"]
 
     thinking_blocks = [b for b in content if b.get("type") == "thinking"]
-    # Should have exactly 2 thinking blocks, not 4 (which would happen
-    # if both top-level thinking_blocks AND anthropic_content thinking blocks
-    # were included)
     assert len(thinking_blocks) == 2
 
 
-def test_fallback_without_anthropic_content():
+def test_fallback_without_content_block_order():
     """
-    When provider_specific_fields does NOT contain 'anthropic_content'
-    (e.g. message was manually constructed), the existing reconstruction
-    logic must still work.
+    When provider_specific_fields does NOT contain 'content_block_order'
+    (e.g. message from a non-Anthropic provider), the existing
+    reconstruction logic must still work unchanged.
     """
     messages = [
         {"role": "user", "content": "Hello"},
@@ -236,14 +210,14 @@ def test_fallback_without_anthropic_content():
     content = assistant_msgs[0]["content"]
     type_sequence = [block["type"] for block in content]
 
-    # Without anthropic_content, existing logic prepends thinking blocks,
+    # Without content_block_order, existing logic prepends thinking blocks,
     # then adds text
     assert "thinking" in type_sequence
     assert "text" in type_sequence
 
 
-def test_text_only_response_no_anthropic_content():
-    """Text-only responses should not store anthropic_content (memory optimisation)."""
+def test_text_only_response_no_content_block_order():
+    """Text-only responses should not store content_block_order."""
     import litellm
     from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 
@@ -286,6 +260,40 @@ def test_text_only_response_no_anthropic_content():
     )
 
     provider = result.choices[0].message.provider_specific_fields or {}
-    assert "anthropic_content" not in provider, (
-        "text-only responses should not carry anthropic_content"
+    assert "content_block_order" not in provider, (
+        "text-only responses should not carry content_block_order"
     )
+
+
+def test_cache_control_preserved_with_reordering():
+    """
+    Verify that litellm's cache_control additions on text blocks are
+    preserved after reordering — proving we don't bypass litellm's
+    processing pipeline.
+    """
+    msg = _make_interleaved_assistant_message()
+    # Simulate litellm adding cache_control to the text content
+    msg["content"] = [
+        {
+            "type": "text",
+            "text": "Here are the results so far.",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+
+    messages = [
+        {"role": "user", "content": "Search for news"},
+        msg,
+        {"role": "user", "content": "Follow up"},
+    ]
+
+    result = anthropic_messages_pt(messages, model="claude-sonnet-4-6", llm_provider="anthropic")
+    assistant_msgs = [m for m in result if m["role"] == "assistant"]
+    content = assistant_msgs[0]["content"]
+
+    text_blocks = [b for b in content if b.get("type") == "text"]
+    assert len(text_blocks) >= 1
+    # The cache_control from litellm processing must survive reordering
+    assert any(
+        b.get("cache_control") == {"type": "ephemeral"} for b in text_blocks
+    ), "cache_control was lost during reordering — litellm processing is being bypassed"
