@@ -78,6 +78,40 @@ else:
     LoggingClass = Any
 
 
+def _extract_content_block_order(
+    completion_response: dict,
+) -> Optional[List[Dict[str, str]]]:
+    """Extract type+id ordering metadata from Anthropic response content blocks.
+
+    Only returns metadata when thinking blocks and >1 server_tool_use blocks
+    coexist, which is the scenario where interleaved ordering matters.
+    Fixes: https://github.com/BerriAI/litellm/issues/23047
+    """
+    raw_content = completion_response.get("content")
+    if raw_content is None:
+        return None
+
+    has_thinking = any(
+        c.get("type") in ("thinking", "redacted_thinking") for c in raw_content
+    )
+    server_tool_use_count = sum(
+        1 for c in raw_content if c.get("type") == "server_tool_use"
+    )
+
+    if not has_thinking or server_tool_use_count <= 1:
+        return None
+
+    order: List[Dict[str, str]] = []
+    for block in raw_content:
+        entry: Dict[str, str] = {"type": block.get("type", "")}
+        if block.get("id"):
+            entry["id"] = block["id"]
+        if block.get("tool_use_id"):
+            entry["tool_use_id"] = block["tool_use_id"]
+        order.append(entry)
+    return order
+
+
 class AnthropicConfig(AnthropicModelInfo, BaseConfig):
     """
     Reference: https://docs.anthropic.com/claude/reference/messages_post
@@ -1734,41 +1768,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             if compaction_blocks is not None:
                 provider_specific_fields["compaction_blocks"] = compaction_blocks
 
-            # Preserve the original content block type ordering so that
-            # round-trip reconstruction in anthropic_messages_pt() can
-            # interleave thinking / server_tool_use / tool_result blocks
-            # in the exact order the API returned them.  Without this,
-            # all thinking blocks are grouped first, which breaks
-            # Anthropic's signature verification when multiple web
-            # searches produce interleaved thinking blocks.
-            # Only the type+identity metadata is stored — not the raw
-            # content — so that litellm transformations (cache points,
-            # etc.) still apply.
-            # Only triggers when there are thinking blocks AND more than
-            # one server_tool_use block (the interleaving problem only
-            # manifests with multiple tool-use blocks).
-            # Fixes: https://github.com/BerriAI/litellm/issues/23047
-            raw_content = completion_response.get("content")
-            if raw_content is not None:
-                _has_thinking = any(
-                    c.get("type") in ("thinking", "redacted_thinking")
-                    for c in raw_content
+            _content_block_order = _extract_content_block_order(
+                completion_response
+            )
+            if _content_block_order is not None:
+                provider_specific_fields["content_block_order"] = (
+                    _content_block_order
                 )
-                _server_tool_use_count = sum(
-                    1
-                    for c in raw_content
-                    if c.get("type") == "server_tool_use"
-                )
-            if raw_content is not None and _has_thinking and _server_tool_use_count > 1:
-                content_block_order = []
-                for block in raw_content:
-                    entry: dict = {"type": block.get("type", "")}
-                    if block.get("id"):
-                        entry["id"] = block["id"]
-                    if block.get("tool_use_id"):
-                        entry["tool_use_id"] = block["tool_use_id"]
-                    content_block_order.append(entry)
-                provider_specific_fields["content_block_order"] = content_block_order
 
             _message = litellm.Message(
                 tool_calls=tool_calls,
