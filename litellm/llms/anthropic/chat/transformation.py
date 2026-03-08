@@ -1744,13 +1744,22 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             # Only the type+identity metadata is stored — not the raw
             # content — so that litellm transformations (cache points,
             # etc.) still apply.
+            # Only triggers when there are thinking blocks AND more than
+            # one server_tool_use block (the interleaving problem only
+            # manifests with multiple tool-use blocks).
             # Fixes: https://github.com/BerriAI/litellm/issues/23047
             raw_content = completion_response.get("content")
-            if raw_content is not None and any(
-                c.get("type")
-                in ("thinking", "redacted_thinking", "server_tool_use")
-                for c in raw_content
-            ):
+            if raw_content is not None:
+                _has_thinking = any(
+                    c.get("type") in ("thinking", "redacted_thinking")
+                    for c in raw_content
+                )
+                _server_tool_use_count = sum(
+                    1
+                    for c in raw_content
+                    if c.get("type") == "server_tool_use"
+                )
+            if raw_content is not None and _has_thinking and _server_tool_use_count > 1:
                 content_block_order = []
                 for block in raw_content:
                     entry: dict = {"type": block.get("type", "")}

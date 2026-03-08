@@ -265,6 +265,84 @@ def test_text_only_response_no_content_block_order():
     )
 
 
+def test_single_server_tool_use_no_content_block_order():
+    """
+    When there's thinking blocks but only a single server_tool_use,
+    content_block_order should NOT be stored (per jph00's feedback:
+    ordering is only needed with thinking + >1 server_tool_use).
+    """
+    import litellm
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    config = AnthropicConfig()
+
+    completion_response = {
+        "id": "msg_single_tool",
+        "type": "message",
+        "role": "assistant",
+        "content": [
+            {
+                "type": "thinking",
+                "thinking": "Let me search for this.",
+                "signature": "sig_abc",
+            },
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_001",
+                "name": "web_search",
+                "input": {"query": "test"},
+            },
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_001",
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "url": "https://example.com",
+                        "title": "Example",
+                        "encrypted_content": "enc_abc",
+                    }
+                ],
+            },
+            {"type": "text", "text": "Here is the result."},
+        ],
+        "model": "claude-sonnet-4-6",
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 100, "output_tokens": 50},
+    }
+
+    class FakeResponse:
+        def json(self):
+            return completion_response
+        headers = {}
+        status_code = 200
+        text = "{}"
+
+    class FakeLogger:
+        model_call_details = {}
+        def post_call(self, **kwargs):
+            pass
+
+    result = config.transform_response(
+        model="claude-sonnet-4-6",
+        raw_response=FakeResponse(),
+        model_response=litellm.ModelResponse(),
+        logging_obj=FakeLogger(),
+        request_data={},
+        messages=[{"role": "user", "content": "Search for test"}],
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+        api_key="test-key",
+        json_mode=False,
+    )
+
+    provider = result.choices[0].message.provider_specific_fields or {}
+    assert "content_block_order" not in provider, (
+        "single server_tool_use with thinking should not need content_block_order"
+    )
+
+
 def test_cache_control_preserved_with_reordering():
     """
     Verify that litellm's cache_control additions on text blocks are
